@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import re
 from dataclasses import field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -334,6 +334,122 @@ class DerivedPredicateConfig:
     @property
     def is_plain(self) -> bool:
         return False
+
+
+@dataclasses.dataclass
+class DuringPredicateConfig:
+    """A predicate that is true at an event that lies inside an interval opened by one predicate and closed by
+    another, e.g. a diagnosis recorded during a hospital stay.
+
+    At each ``(subject_id, timestamp)`` row ``t``, let ``o`` be the latest ``opens`` event at or before ``t``
+    and ``c`` the latest ``closes`` event strictly before ``t``. The predicate is ``1`` if ``o`` exists and
+    ``c`` does not, or ``c < o``; else ``0``. So a row at the opening timestamp is inside
+    (``start_inclusive``) and a row at the closing timestamp is inside (``end_inclusive``); setting either to
+    ``False`` excludes it.
+    A close and an open at the same timestamp leave the interval closed after that timestamp. With
+    ``truncate`` (a polars duration such as ``"1d"``), every timestamp is first floored to that unit, as in
+    OMOP's visit dates.
+
+    It is a derived predicate: it is evaluated after the plain predicates, in the topological order of the
+    predicate graph, only at rows that already exist, and is ``0`` on null-time (static) rows. Combine it with
+    an event in ``and(...)`` to qualify that event, e.g. ``and(diabetic_ketoacidosis, in_hospital)``.
+
+    Args:
+        opens: The predicate whose events open the interval.
+        closes: The predicate whose events close the interval.
+        start_inclusive: Whether a row at the opening timestamp is inside.
+        end_inclusive: Whether a row at the closing timestamp is inside.
+        truncate: An optional polars duration string to floor every timestamp to before comparing.
+
+    Examples:
+        >>> cfg = DuringPredicateConfig(opens="admission", closes="discharge")
+        >>> cfg.input_predicates
+        ['admission', 'discharge']
+        >>> cfg.static, cfg.is_plain
+        (False, False)
+        >>> DuringPredicateConfig(opens="admission", closes="admission")
+        Traceback (most recent call last):
+            ...
+        ValueError: During predicate 'opens' and 'closes' must differ; got 'admission' for both.
+        >>> DuringPredicateConfig(opens="admission", closes="")
+        Traceback (most recent call last):
+            ...
+        ValueError: During predicate 'closes' must name a predicate; got ''.
+        >>> DuringPredicateConfig(opens="admission", closes="discharge", truncate="daily")
+        Traceback (most recent call last):
+            ...
+        ValueError: During predicate truncate must be a polars duration string such as '1d'; got 'daily'.
+    """
+
+    opens: str
+    closes: str
+    start_inclusive: bool = True
+    end_inclusive: bool = True
+    truncate: str | None = None
+
+    def __post_init__(self) -> None:
+        for key in ("opens", "closes"):
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"During predicate '{key}' must name a predicate; got {value!r}.")
+        if self.opens == self.closes:
+            raise ValueError(
+                f"During predicate 'opens' and 'closes' must differ; got '{self.opens}' for both."
+            )
+        if self.truncate is not None:
+            try:
+                pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
+            except Exception as e:
+                raise ValueError(
+                    f"During predicate truncate must be a polars duration string such as '1d'; got "
+                    f"{self.truncate!r}."
+                ) from e
+
+    @property
+    def input_predicates(self) -> list[str]:
+        return [self.opens, self.closes]
+
+    @property
+    def static(self) -> bool:
+        return False
+
+    @property
+    def is_plain(self) -> bool:
+        return False
+
+
+def _derived_inputs(name: str, definition: Any) -> list[str] | None:
+    """The predicates a raw (YAML) predicate definition reads, or ``None`` for a plain predicate.
+
+    Examples:
+        >>> _derived_inputs("a_or_b", {"expr": "or(a, b)"})
+        ['a', 'b']
+        >>> _derived_inputs("in_stay", {"during": {"opens": "admission", "closes": "discharge"}})
+        ['admission', 'discharge']
+        >>> _derived_inputs("hf", {"code": "HF"}) is None
+        True
+        >>> _derived_inputs("bad", {"during": {"opens": "a", "closes": "b"}, "code": "HF"})
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'bad' defines 'during' together with other keys: code
+    """
+    if not isinstance(definition, dict):
+        return None
+    if "expr" in definition:
+        return DerivedPredicateConfig(**definition).input_predicates
+    if "during" in definition:
+        return _parse_during(name, definition).input_predicates
+    return None
+
+
+def _parse_during(name: str, definition: dict[str, Any]) -> DuringPredicateConfig:
+    extra = sorted(set(definition) - {"during"})
+    if extra:
+        raise ValueError(f"Predicate '{name}' defines 'during' together with other keys: {', '.join(extra)}")
+    spec = definition["during"]
+    if not isinstance(spec, dict):
+        raise ValueError(f"Predicate '{name}': 'during' must be a mapping (opens, closes, ...).")
+    return DuringPredicateConfig(**spec)
 
 
 @dataclasses.dataclass
@@ -1136,7 +1252,7 @@ class TaskExtractorConfig:
         KeyError: "Trigger event predicate 'bar' not found in predicates: foo"
     """
 
-    predicates: dict[str, PlainPredicateConfig | DerivedPredicateConfig]
+    predicates: dict[str, PlainPredicateConfig | DerivedPredicateConfig | DuringPredicateConfig]
     trigger: EventConfig
     windows: dict[str, WindowConfig] | None
     label_window: str | None = None
@@ -1418,8 +1534,10 @@ class TaskExtractorConfig:
                     f"Something referenced predicate '{pred}' that wasn't defined in the configuration."
                 )
 
-            if "expr" in all_predicates[pred]:
-                stack = list(DerivedPredicateConfig(**all_predicates[pred]).input_predicates)
+            inputs = _derived_inputs(pred, all_predicates[pred])
+            if inputs is not None:
+                stack = list(inputs)
+                expanded = set()  # so a cyclic definition reaches the DAG check instead of looping here
 
                 while stack:
                     nested_pred = stack.pop()
@@ -1430,10 +1548,12 @@ class TaskExtractorConfig:
                             "configuration."
                         )
 
-                    # if nested_pred is a DerivedPredicateConfig, unpack input_predicates and add to stack
-                    if "expr" in all_predicates[nested_pred]:
-                        derived_config = DerivedPredicateConfig(**all_predicates[nested_pred])
-                        stack.extend(derived_config.input_predicates)
+                    # if nested_pred is a derived (or during) predicate, unpack its inputs and add to stack
+                    nested_inputs = _derived_inputs(nested_pred, all_predicates[nested_pred])
+                    if nested_inputs is not None:
+                        if nested_pred not in expanded:
+                            expanded.add(nested_pred)
+                            stack.extend(nested_inputs)
                         referenced_predicates.add(nested_pred)  # also add itself to referenced_predicates
                     else:
                         # if nested_pred is a PlainPredicateConfig, only add it to referenced_predicates
@@ -1445,6 +1565,8 @@ class TaskExtractorConfig:
         for n, p in predicates_to_parse.items():
             if "expr" in p:
                 predicate_objs[n] = DerivedPredicateConfig(**p)
+            elif isinstance(p, dict) and "during" in p:
+                predicate_objs[n] = _parse_during(n, p)
             else:
                 if isinstance(p, str):
                     raise ValueError(
@@ -1499,7 +1621,7 @@ class TaskExtractorConfig:
             match predicate:
                 case PlainPredicateConfig():
                     pass
-                case DerivedPredicateConfig():
+                case DerivedPredicateConfig() | DuringPredicateConfig():
                     for pred in predicate.input_predicates:
                         dag_relationships.append((pred, name))
                 case _:
@@ -1519,6 +1641,15 @@ class TaskExtractorConfig:
             raise KeyError(
                 f"Missing {len(missing_predicates)} relationships: " + "; ".join(missing_predicates)
             )
+
+        for name, predicate in self.predicates.items():
+            if isinstance(predicate, DuringPredicateConfig):
+                for pred in predicate.input_predicates:
+                    if self.predicates[pred].static:
+                        raise ValueError(
+                            f"During predicate '{name}' uses the static predicate '{pred}', which has no "
+                            "timestamp."
+                        )
 
         self._predicate_dag_graph = nx.DiGraph(dag_relationships)
         if not nx.is_directed_acyclic_graph(self._predicate_dag_graph):
