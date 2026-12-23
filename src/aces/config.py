@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import re
 from dataclasses import field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,8 +15,11 @@ import networkx as nx
 import polars as pl
 import ruamel.yaml
 from bigtree import Node
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 from pytimeparse import parse
 
+from . import __version__
 from .types import (
     ANY_EVENT_COLUMN,
     END_OF_RECORD_KEY,
@@ -29,12 +32,139 @@ from .utils import parse_timedelta
 if TYPE_CHECKING:
     from collections import OrderedDict
 
-# A polars duration string such as "1d", "12h" or "1mo2w"; checked before polars sees it, because older polars
-# versions panic (pyo3 PanicException, not an Exception) on an invalid duration instead of raising.
-_POLARS_DURATION = re.compile(r"^(?:\d+(?:ns|us|ms|s|m|h|d|w|mo|q|y))+$")
+# A polars duration string such as "1d", "12h" or "1mo2w", parsed here and never handed to polars unchecked:
+# polars 1.30 panics (pyo3 PanicException, not an Exception) on a malformed, zero or overflowing duration, and
+# newer versions take a zero duration as no truncation and an overflowing one with wrong results.
+_DURATION_PART = r"([0-9]+)(ns|us|ms|mo|s|m|h|d|w|q|y)"
+_POLARS_DURATION = re.compile(f"(?:{_DURATION_PART})+")
+# The longest each unit can be, in nanoseconds; polars keeps a duration in 64-bit nanoseconds.
+_DURATION_UNIT_NS = {
+    "ns": 1,
+    "us": 10**3,
+    "ms": 10**6,
+    "s": 10**9,
+    "m": 60 * 10**9,
+    "h": 3600 * 10**9,
+    "d": 86400 * 10**9,
+    "w": 7 * 86400 * 10**9,
+    "mo": 31 * 86400 * 10**9,
+    "q": 92 * 86400 * 10**9,
+    "y": 366 * 86400 * 10**9,
+}
+
+
+def polars_duration_error(value: Any) -> str | None:
+    """Why ``value`` is not a usable polars truncation duration, or ``None`` if it is.
+
+    It must be a string of ASCII-digit counts and polars units (``ns``, ``us``, ``ms``, ``s``, ``m``, ``h``,
+    ``d``, ``w``, ``mo``, ``q``, ``y``), not zero, and at most about 292 years, which is what fits in polars'
+    64-bit nanoseconds.
+
+    Examples:
+        >>> [polars_duration_error(v) for v in ["1d", "12h", "1mo2w", "0d1h", "290y"]]
+        [None, None, None, None, None]
+        >>> polars_duration_error("daily")
+        'not a polars duration string'
+        >>> polars_duration_error("1d\\n"), polars_duration_error("\\uff11d"), polars_duration_error(1)
+        ('not a polars duration string', 'not a polars duration string', 'not a polars duration string')
+        >>> polars_duration_error("0d"), polars_duration_error("00h0m")
+        ('a zero duration', 'a zero duration')
+        >>> polars_duration_error("99999999999999999999d")
+        'longer than polars can represent (about 292 years)'
+    """
+    if not isinstance(value, str) or _POLARS_DURATION.fullmatch(value) is None:
+        return "not a polars duration string"
+    total_ns = sum(int(n) * _DURATION_UNIT_NS[unit] for n, unit in re.findall(_DURATION_PART, value))
+    if total_ns == 0:
+        return "a zero duration"
+    if total_ns >= 2**63:
+        return "longer than polars can represent (about 292 years)"
+    return None
+
+
+def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
+    """Whether ``key`` (``within``, ``during``) of a raw predicate definition is a predicate or a filter.
+
+    A plain predicate's keys other than its fields filter MEDS columns of that name, so with ``code`` present
+    the key is a column filter unless its value is a mapping no filter can be (filters are values,
+    ``{regex: ...}`` or ``{any: [...]}``). Every definition that was a plain predicate before the key existed
+    stays one.
+
+    Examples:
+        >>> _is_spec_key({"during": {"opens": "a", "closes": "b"}}, "during")
+        True
+        >>> _is_spec_key({"code": "X", "during": "night"}, "during")
+        False
+        >>> _is_spec_key({"code": "X", "during": {"regex": "^ni"}}, "during")
+        False
+        >>> _is_spec_key({"code": "X", "during": {"opens": "a", "closes": "b"}}, "during")
+        True
+        >>> _is_spec_key({"within": {"of": "a"}}, "within")
+        True
+        >>> _is_spec_key({"code": "X", "within": "night"}, "within")
+        False
+        >>> _is_spec_key({"code": "X", "within": {"regex": "^ni"}}, "within")
+        False
+        >>> _is_spec_key({"code": "X", "within": {"of": "a"}}, "within")
+        True
+        >>> _is_spec_key({"code": "X"}, "within")
+        False
+    """
+    if key not in definition:
+        return False
+    if "code" not in definition:
+        return True
+    value = definition[key]
+    return isinstance(value, dict) and not set(value) <= {"regex", "any"}
 
 
 logger = logging.getLogger(__name__)
+
+
+def check_aces_version(required: str, installed: str | None = None) -> None:
+    """Checks that the installed ACES version is in the range a config declares with ``aces_version``.
+
+    Args:
+        required: A PEP 440 version range, e.g. ``">=0.8.2"`` or ``">=0.8.2, <0.9"``.
+        installed: The installed ACES version (by default, ``aces.__version__``). Pre-release and development
+            versions are allowed, so ``0.8.3.dev1`` satisfies ``>=0.8.2``. If it cannot be parsed (e.g.
+            ``"unknown"`` when ACES is not installed as a package), the check is skipped with a warning.
+
+    Raises:
+        ValueError: If ``required`` is not a valid version range, or ``installed`` is not in it.
+
+    Examples:
+        >>> check_aces_version(">=0.8.2", "0.8.2")
+        >>> check_aces_version(">=0.8.2, <0.9", "0.8.3.dev1+g0489867")
+        >>> check_aces_version(">=0.8.2", "unknown")
+        >>> check_aces_version(">=0.8.2", "0.8.1")
+        Traceback (most recent call last):
+            ...
+        ValueError: This config requires ACES >=0.8.2, but 0.8.1 is installed.
+        >>> check_aces_version("0.8.2", "0.8.2")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid 'aces_version': '0.8.2'. Expected a version range such as '>=0.8.2'.
+    """
+    try:
+        spec = SpecifierSet(str(required))
+    except InvalidSpecifier as e:
+        raise ValueError(
+            f"Invalid 'aces_version': '{required}'. Expected a version range such as '>=0.8.2'."
+        ) from e
+
+    if installed is None:
+        installed = __version__
+    try:
+        version = Version(installed)
+    except InvalidVersion:
+        logger.warning(
+            f"Could not determine the installed ACES version; not checking 'aces_version: {spec}'."
+        )
+        return
+
+    if not spec.contains(version, prereleases=True):
+        raise ValueError(f"This config requires ACES {required}, but {installed} is installed.")
 
 
 @dataclasses.dataclass
@@ -500,7 +630,7 @@ class WithinPredicateConfig:
         Traceback (most recent call last):
             ...
         ValueError: Within predicate truncate must be a polars duration string such as '1d' or '1y'; got
-        'fortnight'.
+        'fortnight', not a polars duration string.
         >>> WithinPredicateConfig(of="")
         Traceback (most recent call last):
             ...
@@ -544,16 +674,11 @@ class WithinPredicateConfig:
             raise ValueError("Within predicate with min=0 and no max is always true.")
         if self.max is not None and self.max < self.min:
             raise ValueError(f"Within predicate max ({self.max}) must be >= min ({self.min}).")
-        if self.truncate is not None:
-            try:
-                if not isinstance(self.truncate, str) or not _POLARS_DURATION.match(self.truncate):
-                    raise ValueError(self.truncate)
-                pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
-            except Exception as e:
-                raise ValueError(
-                    "Within predicate truncate must be a polars duration string such as '1d' or '1y'; got "
-                    f"{self.truncate!r}."
-                ) from e
+        if self.truncate is not None and (error := polars_duration_error(self.truncate)) is not None:
+            raise ValueError(
+                "Within predicate truncate must be a polars duration string such as '1d' or '1y'; got "
+                f"{self.truncate!r}, {error}."
+            )
 
     @property
     def input_predicates(self) -> list[str]:
@@ -584,14 +709,18 @@ def _derived_inputs(name: str, definition: Any) -> list[str] | None:
         Traceback (most recent call last):
             ...
         ValueError: Predicate 'bad' defines 'within' together with other keys: code
+        >>> _derived_inputs("bad", {"during": {"opens": "a", "closes": "b"}, "code": "HF"})
+        Traceback (most recent call last):
+            ...
+        ValueError: Predicate 'bad' defines 'during' together with other keys: code
     """
     if not isinstance(definition, dict):
         return None
     if "expr" in definition:
         return DerivedPredicateConfig(**definition).input_predicates
-    if "within" in definition:
+    if _is_spec_key(definition, "within"):
         return _parse_within(name, definition).input_predicates
-    if "during" in definition:
+    if _is_spec_key(definition, "during"):
         return _parse_during(name, definition).input_predicates
     return None
 
@@ -611,14 +740,20 @@ class DuringPredicateConfig:
     """A predicate that is true at an event that lies inside an interval opened by one predicate and closed by
     another, e.g. a diagnosis recorded during a hospital stay.
 
-    At each ``(subject_id, timestamp)`` row ``t``, let ``o`` be the latest ``opens`` event at or before ``t``
-    and ``c`` the latest ``closes`` event strictly before ``t``. The predicate is ``1`` if ``o`` exists and
-    ``c`` does not, or ``c < o``; else ``0``. So a row at the opening timestamp is inside
-    (``start_inclusive``) and a row at the closing timestamp is inside (``end_inclusive``); setting either to
-    ``False`` excludes it.
-    A close and an open at the same timestamp leave the interval closed after that timestamp. With
-    ``truncate`` (a polars duration such as ``"1d"``), every timestamp is first floored to that unit, as in
-    OMOP's visit dates.
+    The state is a forward scan over each subject's timestamps (floored to ``truncate`` first, if set, as with
+    OMOP's visit dates). With ``a`` and ``b`` the numbers of ``opens`` and ``closes`` events at a timestamp
+    (the sums of their columns), the interval is open after it if ``a > b``, closed if ``a < b``, and as it
+    was before if ``a == b``. Without ties this is the last event: an ``opens`` opens the interval (a second
+    one keeps it open) and a ``closes`` closes it. At a tie the closes first end the interval open before,
+    each further close ends a zero-length interval with one of the opens, and an open left over starts an
+    interval that stays open: a stay that closes on the day the next one opens leaves the interval open, a
+    one-day stay leaves it closed.
+
+    A row at ``t`` is ``1`` if the interval was open before ``t`` and nothing closes at ``t``, or it was open
+    and something closes at ``t`` with ``end_inclusive``, or something opens at ``t`` with ``start_inclusive``
+    and the interval is open after ``t`` (or with ``end_inclusive`` too, something also closes at ``t``: a
+    zero-length interval); else ``0``. So a row at the opening timestamp is inside (``start_inclusive``) and a
+    row at the closing timestamp is inside (``end_inclusive``); setting either to ``False`` excludes it.
 
     It is a derived predicate: it is evaluated after the plain predicates, in the topological order of the
     predicate graph, only at rows that already exist, and is ``0`` on null-time (static) rows. Combine it with
@@ -648,7 +783,8 @@ class DuringPredicateConfig:
         >>> DuringPredicateConfig(opens="admission", closes="discharge", truncate="daily")
         Traceback (most recent call last):
             ...
-        ValueError: During predicate truncate must be a polars duration string such as '1d'; got 'daily'.
+        ValueError: During predicate truncate must be a polars duration string such as '1d'; got 'daily',
+        not a polars duration string.
     """
 
     opens: str
@@ -666,16 +802,11 @@ class DuringPredicateConfig:
             raise ValueError(
                 f"During predicate 'opens' and 'closes' must differ; got '{self.opens}' for both."
             )
-        if self.truncate is not None:
-            try:
-                if not isinstance(self.truncate, str) or not _POLARS_DURATION.match(self.truncate):
-                    raise ValueError(self.truncate)
-                pl.select(pl.lit(datetime(2000, 1, 1)).dt.truncate(self.truncate))
-            except Exception as e:
-                raise ValueError(
-                    f"During predicate truncate must be a polars duration string such as '1d'; got "
-                    f"{self.truncate!r}."
-                ) from e
+        if self.truncate is not None and (error := polars_duration_error(self.truncate)) is not None:
+            raise ValueError(
+                f"During predicate truncate must be a polars duration string such as '1d'; got "
+                f"{self.truncate!r}, {error}."
+            )
 
     @property
     def input_predicates(self) -> list[str]:
@@ -1264,6 +1395,179 @@ class EventConfig:
             raise ValueError(f"The trigger's 'every' must be a positive duration. Got: '{self.every}'")
 
 
+INCLUDES_KEY = "includes"
+
+
+def merge_config_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merges ``override`` into ``base`` and returns the result, leaving both arguments unchanged.
+
+    Mappings are merged key by key, recursively. Any other value in ``override`` (a string, number, list
+    or ``None``) replaces the value in ``base``, so a list such as ``supported_datasets`` is replaced, not
+    extended. Keys cannot be removed.
+
+    Examples:
+        >>> base = {
+        ...     "trigger": "admission",
+        ...     "windows": {"target": {"start": "input.end", "end": "start + 1d", "has": {"A": "(1, None)"}}},
+        ...     "metadata": {"supported_datasets": ["X", "Y"]},
+        ... }
+        >>> override = {
+        ...     "windows": {"target": {"has": {"death": "(None, 0)"}}, "followed": {"start": "target.end"}},
+        ...     "metadata": {"supported_datasets": ["X"]},
+        ... }
+        >>> merge_config_dicts(base, override)
+        {'trigger': 'admission',
+         'windows': {'target': {'start': 'input.end', 'end': 'start + 1d', 'has': {'A': '(1, None)',
+                                                                                   'death': '(None, 0)'}},
+                     'followed': {'start': 'target.end'}},
+         'metadata': {'supported_datasets': ['X']}}
+        >>> merge_config_dicts(
+        ...     {"windows": {"target": {"start": "trigger"}}}, {"windows": {"target": {"start": None}}}
+        ... )
+        {'windows': {'target': {'start': None}}}
+        >>> base["windows"]["target"]["has"]
+        {'A': '(1, None)'}
+    """
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_config_dicts(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_config_dict(config_path: str | Path, _included_from: tuple[Path, ...] = ()) -> dict[str, Any]:
+    """Reads a configuration YAML file into a dictionary, resolving the files it lists under ``includes``.
+
+    ``includes`` takes one path or a list of paths to other YAML files, relative to the file that lists
+    them. They are merged in order with {py:func}`merge_config_dicts`, then the file's own keys are merged on
+    top, so the file overrides what it includes and a later include overrides an earlier one. Included files
+    may list includes of their own. Nothing else is interpreted here, so an included file need not be a
+    complete task.
+
+    Args:
+        config_path: The path to the YAML file.
+
+    Returns:
+        The merged configuration, without the ``includes`` key. An empty file gives an empty dictionary.
+
+    Raises:
+        FileNotFoundError: If the file, or a file it includes, does not exist.
+        ValueError: If a file is not a ``.yaml`` file or does not hold a mapping, if ``includes`` is not a
+            path or a list of paths, or if the includes form a cycle.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     (d / "partials").mkdir()
+        ...     _ = (d / "base.yaml").write_text(
+        ...         "metadata:\\n  description: base\\n"
+        ...         "predicates:\\n  death:\\n    code: OLD_DEATH\\n"
+        ...         "trigger: admission\\n"
+        ...         "windows:\\n  target:\\n    start: trigger\\n    end: start + 1d\\n    label: death\\n"
+        ...     )
+        ...     _ = (d / "partials" / "censored.yaml").write_text(
+        ...         "predicates:\\n  death:\\n    code: MEDS_DEATH\\n"
+        ...         "windows:\\n  target:\\n    has:\\n      death: (None, 0)\\n"
+        ...     )
+        ...     _ = (d / "variant.yaml").write_text(
+        ...         "includes:\\n  - base.yaml\\n  - partials/censored.yaml\\n"
+        ...         "metadata:\\n  description: variant\\n"
+        ...     )
+        ...     load_config_dict(d / "variant.yaml")
+        {'metadata': {'description': 'variant'},
+         'predicates': {'death': {'code': 'MEDS_DEATH'}},
+         'trigger': 'admission',
+         'windows': {'target': {'start': 'trigger', 'end': 'start + 1d', 'label': 'death',
+                                'has': {'death': '(None, 0)'}}}}
+
+        A single path works too, and an empty file reads as an empty dictionary:
+
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "empty.yaml").write_text("")
+        ...     _ = (d / "task.yaml").write_text("includes: empty.yaml\\ntrigger: admission\\n")
+        ...     load_config_dict(d / "empty.yaml"), load_config_dict(d / "task.yaml")
+        ({}, {'trigger': 'admission'})
+
+        Errors name the file that lists the bad include:
+
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "task.yaml").write_text("includes: missing.yaml\\n")
+        ...     load_config_dict(d / "task.yaml")
+        Traceback (most recent call last):
+            ...
+        FileNotFoundError: Cannot load missing configuration file .../missing.yaml
+            (included from .../task.yaml)!
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "a.yaml").write_text("includes: b.yaml\\n")
+        ...     _ = (d / "b.yaml").write_text("includes: [a.yaml]\\n")
+        ...     load_config_dict(d / "a.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: Configuration includes form a cycle: .../a.yaml -> .../b.yaml -> .../a.yaml
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "task.yaml").write_text("includes:\\n  file: base.yaml\\n")
+        ...     load_config_dict(d / "task.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: 'includes' in .../task.yaml must be a path or a list of paths. Got: {'file': 'base.yaml'}
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     d = Path(d)
+        ...     _ = (d / "task.yaml").write_text("- a\\n- b\\n")
+        ...     load_config_dict(d / "task.yaml")
+        Traceback (most recent call last):
+            ...
+        ValueError: Configuration file .../task.yaml must hold a mapping. Got: list
+    """
+    if isinstance(config_path, str):
+        config_path = Path(config_path)
+
+    source = f" (included from {_included_from[-1]!s})" if _included_from else ""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Cannot load missing configuration file {config_path.resolve()!s}{source}!")
+    if config_path.suffix != ".yaml":
+        raise ValueError(
+            f"Only supports reading from '.yaml'. Got: '{config_path.suffix}' in "
+            f"'{config_path.name}'{source}."
+        )
+
+    resolved_path = config_path.resolve()
+    if resolved_path in _included_from:
+        chain = " -> ".join(str(p) for p in (*_included_from, resolved_path))
+        raise ValueError(f"Configuration includes form a cycle: {chain}")
+
+    yaml = ruamel.yaml.YAML(typ="safe", pure=True)
+    loaded = yaml.load(config_path.read_text())
+    if loaded is None:
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"Configuration file {resolved_path!s} must hold a mapping. Got: {type(loaded).__name__}"
+        )
+
+    includes = loaded.pop(INCLUDES_KEY, None)
+    if includes is None:
+        return loaded
+    if isinstance(includes, str):
+        includes = [includes]
+    if not isinstance(includes, list) or not all(isinstance(p, str) for p in includes):
+        raise ValueError(
+            f"'{INCLUDES_KEY}' in {resolved_path!s} must be a path or a list of paths. Got: {includes!r}"
+        )
+
+    merged = {}
+    for include in includes:
+        include_path = resolved_path.parent / include
+        merged = merge_config_dicts(merged, load_config_dict(include_path, (*_included_from, resolved_path)))
+    return merge_config_dicts(merged, loaded)
+
+
 @dataclasses.dataclass
 class TaskExtractorConfig:
     """A configuration object for parsing the plain-data stored in a task extractor config.
@@ -1693,16 +1997,7 @@ class TaskExtractorConfig:
         if isinstance(config_path, str):
             config_path = Path(config_path)
 
-        if not config_path.is_file():
-            raise FileNotFoundError(f"Cannot load missing configuration file {config_path.resolve()!s}!")
-
-        if config_path.suffix == ".yaml":
-            yaml = ruamel.yaml.YAML(typ="safe", pure=True)
-            loaded_dict = yaml.load(config_path.read_text())
-        else:
-            raise ValueError(
-                f"Only supports reading from '.yaml'. Got: '{config_path.suffix}' in '{config_path.name}'."
-            )
+        loaded_dict = load_config_dict(config_path)
 
         overriding_predicates = {}
         overriding_demographics = {}
@@ -1738,6 +2033,12 @@ class TaskExtractorConfig:
         # in the YAML
         _ = loaded_dict.pop("description", None)
         _ = loaded_dict.pop("metadata", None)
+
+        # Checked first, so a config written for another ACES version fails with this error rather than an
+        # unrelated one from syntax this version does not support.
+        aces_version = loaded_dict.pop("aces_version", None)
+        if aces_version is not None:
+            check_aces_version(aces_version)
 
         trigger = loaded_dict.pop("trigger")
         windows = loaded_dict.pop("windows", None)
@@ -1801,7 +2102,7 @@ class TaskExtractorConfig:
                             "configuration."
                         )
 
-                    # if nested_pred is a derived, within or during predicate, unpack its inputs
+                    # if nested_pred is derived (expr, within, during), unpack its inputs and add to stack
                     nested_inputs = _derived_inputs(nested_pred, all_predicates[nested_pred])
                     if nested_inputs is not None:
                         if nested_pred not in expanded:
@@ -1818,9 +2119,9 @@ class TaskExtractorConfig:
         for n, p in predicates_to_parse.items():
             if "expr" in p:
                 predicate_objs[n] = DerivedPredicateConfig(**p)
-            elif isinstance(p, dict) and "within" in p:
+            elif isinstance(p, dict) and _is_spec_key(p, "within"):
                 predicate_objs[n] = _parse_within(n, p)
-            elif isinstance(p, dict) and "during" in p:
+            elif isinstance(p, dict) and _is_spec_key(p, "during"):
                 predicate_objs[n] = _parse_during(n, p)
             else:
                 if isinstance(p, str):
@@ -1909,7 +2210,6 @@ class TaskExtractorConfig:
                     f"Within predicate '{name}' counts the static predicate '{of}', which has no timestamp; "
                     f"combine it with and(...) instead."
                 )
-
         for name, predicate in self.predicates.items():
             if isinstance(predicate, DuringPredicateConfig):
                 for pred in predicate.input_predicates:

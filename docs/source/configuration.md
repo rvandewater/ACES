@@ -36,6 +36,22 @@ In the machine form used by ACES, the configuration file consists of three parts
 
 Below, we will detail each of these configuration objects.
 
+A configuration file can also declare the ACES versions it is written for, with an optional top-level
+`aces_version` key holding a [PEP 440](https://peps.python.org/pep-0440/#version-specifiers) version range.
+Quote it, as YAML reads a leading `>` as the start of a block of text:
+
+```yaml
+aces_version: '>=0.8.2'
+```
+
+When the configuration is loaded, the installed ACES version is checked against this range before anything
+else, and loading fails with a clear error if it does not match (e.g., `This config requires ACES >=0.8.2, but 0.8.1 is installed.`). Releases can change the cohort an unchanged configuration extracts (e.g., the window
+bounds in 0.8.0, or the handling of `MEDS_BIRTH` rows in 0.8.0 to 0.8.2), so declaring a version keeps a
+configuration from silently giving a different cohort elsewhere. ACES versions from before this key was added
+reject it as an unrecognized key, so a configuration that declares a version also fails on those, rather than
+running unchecked. Development builds made after a release satisfy a range starting at that release (e.g.,
+`0.8.3.dev1` satisfies `>=0.8.2`).
+
 ______________________________________________________________________
 
 ### Predicates: `PlainPredicateConfig` and `DerivedPredicateConfig`
@@ -172,7 +188,8 @@ Fields of `within`:
   `max` is given (`max: 0` alone means "absent"); `max` defaults to no upper bound.
 - `truncate`: an optional [polars duration](https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.dt.truncate.html)
   (`1d`, `1h`, `1y`) to which every timestamp, the event's and the counted ones', is floored first. With
-  `truncate: 1d`, `start: -1d, end: 1d` means the previous, same or next calendar day (OMOP-style dates).
+  `truncate: 1d`, `start: -1d, end: 1d` means the previous, same or next calendar day (OMOP-style dates). It
+  must be more than zero and at most about 292 years.
 
 Semantics:
 
@@ -190,6 +207,9 @@ Semantics:
    row, including rows that match no predicate, so ACES does not prune such rows for that task (nor when it is
    counted by another `within` predicate). Window summaries still list every predicate column; for `within`
    columns, and predicates derived from them, those counts are counts of the rows that exist.
+
+A plain predicate can still filter a MEDS column named `within`, as any other extra column: with `code` present,
+`within: night` or `within: {regex: ...}` is a column filter, not a `within` predicate.
 
 #### {py:class}`aces.config.DuringPredicateConfig`: Whether Each Event Lies Inside an Interval
 
@@ -219,16 +239,42 @@ Fields of `during`:
 - `start_inclusive`, `end_inclusive`: whether an event at the opening / closing timestamp is inside.
   Defaults: `true` (so a diagnosis timed at the discharge of its stay is inside the stay).
 - `truncate`: an optional polars duration (`1d`) to which every timestamp is floored first; with `1d`, events
-  anywhere on the admission or discharge day are inside, as with OMOP visit dates.
+  anywhere on the admission or discharge day are inside, as with OMOP visit dates. It must be more than zero
+  and at most about 292 years.
 
-Semantics: at an event at time `t`, the predicate is 1 if the latest `opens` event at or before `t` is later
-than the latest `closes` event before `t` (the inclusivity flags turn "at or before" into "before" and vice
-versa). So an `opens` while already inside keeps the interval open, a single `closes` closes it, and an
-interval opened and closed at the same timestamp is closed after it. Like other derived predicates, it is
-evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 on null-time rows. Used inside
-`and(event, ...)` its value does not depend on which other rows exist; used on its own (as the trigger, the label
-or in `has`), or as an input of another `during` predicate, it makes ACES keep every row for that task (no
-pruning). Window summaries count `during` columns, and predicates derived from them, over the rows that exist.
+Semantics: the interval state is a forward scan over each subject's (truncated) timestamps. At a timestamp
+with `a` opens and `b` closes events (the sums of the two predicates' columns there), the interval is open
+afterwards if `a > b`, closed if `a < b`, and unchanged if `a = b`. Without ties this is the latest event: an
+`opens` while already inside keeps the interval open and a single `closes` closes it. Ties, which date-only
+data makes common, are read from the state before the timestamp: the closes first end the interval that was
+open, each further close ends a zero-length interval with one of the opens, and an open left over starts a
+new interval. So with `truncate: 1d`:
+
+| before day D | on day D                               | after day D |
+| ------------ | -------------------------------------- | ----------- |
+| inside       | a stay closes, the next one opens      | inside      |
+| outside      | a one-day stay                         | outside     |
+| inside       | a stay closes, a one-day stay          | outside     |
+| outside      | a one-day visit and a longer stay open | inside      |
+
+With `truncate`, all events on one day are one timestamp: their order within the day is not used. Every
+event of a plain predicate counts, duplicates included, so a tie depends on what `opens` and `closes` match (a
+derived `and()`/`or()` counts once per timestamp, as its column is 0 or 1). `opens` and `closes`
+work best as clean start and end events of one kind of interval. If `opens` also matches events that are not
+interval starts (e.g. drug administrations), then an `opens` on the day an open interval closes keeps it open,
+and more `opens` than `closes` on a day open it.
+
+An event at time `t` is inside if the interval was open before `t` and nothing closes at `t` (or
+`end_inclusive`), or if something opens at `t` (and `start_inclusive`) and the interval is open after `t`, or
+if both flags are set and something opens and closes at `t` (a zero-length interval). Like other derived
+predicates, it is evaluated per `(subject_id, timestamp)` row, only at rows that exist, and is 0 on null-time
+rows. Used inside `and(event, ...)` its value does not depend on which other rows exist; used on its own (as
+the trigger, the label or in `has`), or as an input of another `during` predicate, it makes ACES keep every row
+for that task (no pruning). Window summaries count `during` columns, and predicates derived from them, over the
+rows that exist.
+
+A plain predicate can still filter a MEDS column named `during`, as any other extra column: with `code` present,
+`during: night` or `during: {regex: ...}` is a column filter, not a `during` predicate.
 
 ______________________________________________________________________
 
@@ -341,3 +387,46 @@ those endpoints are left unconstrained. Likewise, unreferenced predicates are al
 > the constraint for predicate `name` with constraint `name: (1, 2)` if the count of observations of predicate
 > `name` in a window was either 1 or 2. All constraints in the dictionary must be satisfied on a window for it
 > to be included.
+
+______________________________________________________________________
+
+### Reusing parts of a task: `includes`
+
+Variants of a task often differ from the original in a few lines, such as one extra constraint. Rather than
+copying the whole file, a configuration can list other YAML files under `includes`, as one path or a list of
+paths relative to the file itself. ACES merges them in order and then merges the file's own keys on top:
+
+- mappings (`predicates`, `windows`, a window's `has`, `metadata`, ...) merge key by key, recursively;
+- any other value (a string, number, list or `null`) replaces the earlier one, so a list such as
+  `supported_datasets` is replaced, not extended;
+- keys cannot be removed, so a partial can add or change predicates, windows and constraints, but not delete
+  them.
+
+An included file need not be a complete task: a _partial_ holds only the part it changes, and may itself list
+`includes`. For example, a partial that excludes patients who die in the target window,
+`partials/death_censored.yaml`:
+
+```yaml
+predicates:
+  death:
+    code: MEDS_DEATH
+windows:
+  target:
+    has:
+      death: (None, 0)
+```
+
+and a variant of a task that uses it, `tasks/my_task_death_censored.yaml`:
+
+```yaml
+includes:
+  - my_task.yaml
+  - ../partials/death_censored.yaml
+metadata:
+  description: my_task, excluding patients who die in the target window.
+```
+
+The variant extracts exactly what the merged configuration would if written out in full, and a
+`predicates_path` overrides its predicates as it would for any other task. To see the merged configuration,
+call {py:func}`aces.config.load_config_dict`, which is also how tools that read a task's `metadata` should
+read a file that uses `includes`.
