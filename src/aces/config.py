@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import re
 from dataclasses import field
 from datetime import timedelta
@@ -53,6 +54,10 @@ _DURATION_UNIT_NS = {
 }
 
 
+# The longest look-back handed to polars, whose durations are 64-bit nanoseconds.
+MAX_POLARS_TIMEDELTA = timedelta(days=2**63 // _DURATION_UNIT_NS["d"])
+
+
 def polars_duration_error(value: Any) -> str | None:
     """Why ``value`` is not a usable polars truncation duration, or ``None`` if it is.
 
@@ -83,7 +88,7 @@ def polars_duration_error(value: Any) -> str | None:
 
 
 def _is_spec_key(definition: dict[str, Any], key: str) -> bool:
-    """Whether ``key`` (``within``, ``during``) of a raw predicate definition is a predicate or a filter.
+    """Whether ``key`` (``within``, ``during``, ``change``) of a raw definition is a predicate or a filter.
 
     A plain predicate's keys other than its fields filter MEDS columns of that name, so with ``code`` present
     the key is a column filter unless its value is a mapping no filter can be (filters are values,
@@ -523,7 +528,7 @@ class DerivedPredicateConfig:
 SPECIAL_PREDICATES = (ANY_EVENT_COLUMN, START_OF_RECORD_KEY, END_OF_RECORD_KEY)
 
 
-def _signed_timedelta(value: str | None, field_name: str) -> timedelta | None:
+def _signed_timedelta(value: str | None, field_name: str, kind: str = "within") -> timedelta | None:
     """Parses an optionally negative duration string (``"-30d"``, ``"1d 12h"``, ``"0d"``); ``None`` stays
     ``None``.
 
@@ -549,7 +554,8 @@ def _signed_timedelta(value: str | None, field_name: str) -> timedelta | None:
         return None
     if not isinstance(value, str):
         raise ValueError(
-            f"Within '{field_name}' must be a duration string or null (e.g. '-30d'); got {value!r}."
+            f"{kind.capitalize()} '{field_name}' must be a duration string or null (e.g. '-30d'); "
+            f"got {value!r}."
         )
     text = value.strip()
     sign = -1 if text.startswith("-") else 1
@@ -557,7 +563,7 @@ def _signed_timedelta(value: str | None, field_name: str) -> timedelta | None:
     seconds = parse(text) if text else None
     if seconds is None:
         raise ValueError(
-            f"Could not parse within '{field_name}' duration '{value}' (e.g. '-30d', '1d 12h', '0d')."
+            f"Could not parse {kind} '{field_name}' duration '{value}' (e.g. '-30d', '1d 12h', '0d')."
         )
     return sign * timedelta(seconds=seconds)
 
@@ -703,6 +709,8 @@ def _derived_inputs(name: str, definition: Any) -> list[str] | None:
         ['hf']
         >>> _derived_inputs("in_stay", {"during": {"opens": "admission", "closes": "discharge"}})
         ['admission', 'discharge']
+        >>> _derived_inputs("rise", {"change": {"of": "crea", "vs": "min", "start": "-2d", "delta_min": 0.3}})
+        ['crea']
         >>> _derived_inputs("hf", {"code": "HF"}) is None
         True
         >>> _derived_inputs("bad", {"within": {"of": "hf"}, "code": "HF"})
@@ -722,6 +730,8 @@ def _derived_inputs(name: str, definition: Any) -> list[str] | None:
         return _parse_within(name, definition).input_predicates
     if _is_spec_key(definition, "during"):
         return _parse_during(name, definition).input_predicates
+    if _is_spec_key(definition, "change"):
+        return _parse_change(name, definition).input_predicates
     return None
 
 
@@ -829,6 +839,178 @@ def _parse_during(name: str, definition: dict[str, Any]) -> DuringPredicateConfi
     if not isinstance(spec, dict):
         raise ValueError(f"Predicate '{name}': 'during' must be a mapping (opens, closes, ...).")
     return DuringPredicateConfig(**spec)
+
+
+@dataclasses.dataclass
+class ChangePredicateConfig:
+    """A predicate that is true at a measurement whose value differs enough from the same subject's earlier
+    values, e.g. a creatinine at least 1.5 times the lowest one of the previous 7 days.
+
+    At a ``(subject_id, timestamp)`` row ``t``, the baseline is the lowest (``vs="min"``), highest (``"max"``)
+    or most recent (``"last"``) value of the plain predicate ``of`` at the timestamps ``u`` with
+    ``t + start <= u <= t + end`` and ``u < t``. The predicate is ``1`` if some value of ``of`` at ``t`` has a
+    difference to the baseline (``value - baseline``) in ``[delta_min, delta_max]``, or a ratio
+    (``value / baseline``) in ``[ratio_min, ratio_max]``; else ``0``, also if there is no earlier value.
+
+    - It never looks ahead, and values at the same timestamp are not earlier than each other. If several
+      share the most recent earlier timestamp, their mean is the ``"last"`` value.
+    - Missing (null, NaN, infinite) values are ignored, and so are earlier values of 0 or less if the limits
+      are on the ratio.
+    - Values are compared as stored, so ``of`` should match one quantity in one unit. A change that equals a
+      limit up to the rounding of 32-bit floats (the MEDS value type) counts as equal to it.
+
+    It is a derived predicate, evaluated only at rows that already exist, and it can be non-zero only where
+    ``of`` has a value. It needs MEDS data.
+
+    Args:
+        of: The plain, non-static predicate whose matching rows give the values.
+        vs: The earlier value to compare with: ``"min"``, ``"max"`` or ``"last"``.
+        start: The start of the look-back relative to the row's timestamp, as a negative duration string
+            (``"-48h"``), or ``None`` for the whole record. It has no default, as a forgotten one would
+            silently compare with the whole record.
+        end: The end of the look-back, as a duration string that is zero or negative. Values at the row's own
+            timestamp never count.
+        delta_min: The smallest ``value - baseline`` for which the predicate is true, or ``None``.
+        delta_max: The largest one, or ``None``. A fall of at least 2 is ``delta_max=-2``.
+        ratio_min: The smallest ``value / baseline`` for which the predicate is true, or ``None``.
+        ratio_max: The largest one, or ``None``. A fall by half is ``ratio_max=0.5``.
+        min_inclusive: Whether a change equal to ``delta_min`` / ``ratio_min`` counts.
+        max_inclusive: Whether a change equal to ``delta_max`` / ``ratio_max`` counts.
+
+    Raises:
+        ValueError: If a field is invalid, the look-back is empty, or the limits are missing or contradictory.
+
+    Examples:
+        >>> cfg = ChangePredicateConfig(of="creatinine", vs="min", start="-48h", delta_min=0.3)
+        >>> cfg.start_offset, cfg.end_offset, cfg.input_predicates
+        (datetime.timedelta(days=-2), datetime.timedelta(0), ['creatinine'])
+        >>> cfg.is_ratio, cfg.static, cfg.is_plain
+        (False, False, False)
+        >>> ChangePredicateConfig(of="creatinine", vs="median", start="-7d", ratio_min=1.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: Change predicate 'vs' must be one of 'min', 'max', 'last'; got 'median'.
+        >>> ChangePredicateConfig(of="creatinine", vs="min", start="-7d")
+        Traceback (most recent call last):
+            ...
+        ValueError: Change predicate needs limits on the difference (delta_min, delta_max) or on the ratio
+        (ratio_min, ratio_max), and not on both.
+        >>> ChangePredicateConfig(of="creatinine", vs="min", start="-7d", end="1d", ratio_min=1.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: Change predicate 'end' must be zero or negative (it only looks back); got '1d'.
+        >>> ChangePredicateConfig(of="creatinine", vs="min", start="48h", ratio_min=1.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: Change predicate look-back ['48h', '0d'] is empty: 'start' must be negative and not after
+        'end'.
+        >>> ChangePredicateConfig(of="creatinine", vs="min", start=None, ratio_min=2, ratio_max=1.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: Change predicate limits are contradictory: no value is >= 2 and <= 1.5.
+        >>> ChangePredicateConfig(of="creatinine", vs="min", start=None, ratio_min=-0.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: Change predicate ratio_min must be above 0; got -0.5.
+    """
+
+    of: str
+    vs: str
+    start: str | None
+    end: str = "0d"
+    delta_min: float | None = None
+    delta_max: float | None = None
+    ratio_min: float | None = None
+    ratio_max: float | None = None
+    min_inclusive: bool = True
+    max_inclusive: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.of, str) or not self.of or self.of in SPECIAL_PREDICATES:
+            raise ValueError(f"Change predicate 'of' must name a plain predicate; got {self.of!r}.")
+        if self.vs not in ("min", "max", "last"):
+            raise ValueError(f"Change predicate 'vs' must be one of 'min', 'max', 'last'; got {self.vs!r}.")
+        self._check_look_back()
+        self._check_limits()
+
+    def _check_look_back(self) -> None:
+        self.start_offset = _signed_timedelta(self.start, "start", "change")
+        self.end_offset = _signed_timedelta(self.end, "end", "change")
+        if self.end_offset is None or self.end_offset > timedelta(0):
+            raise ValueError(
+                f"Change predicate 'end' must be zero or negative (it only looks back); got {self.end!r}."
+            )
+        if self.start_offset is None:
+            return
+        if self.start_offset >= timedelta(0) or self.start_offset > self.end_offset:
+            raise ValueError(
+                f"Change predicate look-back [{self.start!r}, {self.end!r}] is empty: 'start' must be "
+                "negative and not after 'end'."
+            )
+        if -self.start_offset > MAX_POLARS_TIMEDELTA:
+            raise ValueError(
+                f"Change predicate 'start' {self.start!r} is longer than polars can represent (about 292 "
+                "years); use null for the whole record."
+            )
+
+    def _check_limits(self) -> None:
+        for limit in ("delta_min", "delta_max", "ratio_min", "ratio_max"):
+            value = getattr(self, limit)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"Change predicate {limit} must be a finite number; got {value!r}.")
+            if limit.startswith("ratio") and value <= 0:
+                raise ValueError(f"Change predicate {limit} must be above 0; got {value!r}.")
+        for flag in ("min_inclusive", "max_inclusive"):
+            if not isinstance(getattr(self, flag), bool):
+                raise ValueError(
+                    f"Change predicate {flag} must be true or false; got {getattr(self, flag)!r}."
+                )
+
+        has_delta = self.delta_min is not None or self.delta_max is not None
+        self.is_ratio = self.ratio_min is not None or self.ratio_max is not None
+        if has_delta == self.is_ratio:
+            raise ValueError(
+                "Change predicate needs limits on the difference (delta_min, delta_max) or on the ratio "
+                "(ratio_min, ratio_max), and not on both."
+            )
+        lower, upper = self.limits
+        if lower is not None and upper is not None:
+            above = ">=" if self.min_inclusive else ">"
+            below = "<=" if self.max_inclusive else "<"
+            if lower > upper or (lower == upper and (above, below) != (">=", "<=")):
+                raise ValueError(
+                    f"Change predicate limits are contradictory: no value is {above} {lower} and "
+                    f"{below} {upper}."
+                )
+
+    @property
+    def limits(self) -> tuple[float | None, float | None]:
+        """The lower and upper limit on the difference or the ratio."""
+        return (self.ratio_min, self.ratio_max) if self.is_ratio else (self.delta_min, self.delta_max)
+
+    @property
+    def input_predicates(self) -> list[str]:
+        return [self.of]
+
+    @property
+    def static(self) -> bool:
+        return False
+
+    @property
+    def is_plain(self) -> bool:
+        return False
+
+
+def _parse_change(name: str, definition: dict[str, Any]) -> ChangePredicateConfig:
+    extra = sorted(set(definition) - {"change"})
+    if extra:
+        raise ValueError(f"Predicate '{name}' defines 'change' together with other keys: {', '.join(extra)}")
+    spec = definition["change"]
+    if not isinstance(spec, dict):
+        raise ValueError(f"Predicate '{name}': 'change' must be a mapping (of, vs, start, delta_min, ...).")
+    return ChangePredicateConfig(**spec)
 
 
 @dataclasses.dataclass
@@ -2102,7 +2284,7 @@ class TaskExtractorConfig:
                             "configuration."
                         )
 
-                    # if nested_pred is derived (expr, within, during), unpack its inputs and add to stack
+                    # if nested_pred is derived (expr, within, ...), unpack its inputs and add to stack
                     nested_inputs = _derived_inputs(nested_pred, all_predicates[nested_pred])
                     if nested_inputs is not None:
                         if nested_pred not in expanded:
@@ -2123,6 +2305,8 @@ class TaskExtractorConfig:
                 predicate_objs[n] = _parse_within(n, p)
             elif isinstance(p, dict) and _is_spec_key(p, "during"):
                 predicate_objs[n] = _parse_during(n, p)
+            elif isinstance(p, dict) and _is_spec_key(p, "change"):
+                predicate_objs[n] = _parse_change(n, p)
             else:
                 if isinstance(p, str):
                     raise ValueError(
@@ -2178,7 +2362,7 @@ class TaskExtractorConfig:
             match predicate:
                 case PlainPredicateConfig():
                     pass
-                case DerivedPredicateConfig() | DuringPredicateConfig():
+                case DerivedPredicateConfig() | DuringPredicateConfig() | ChangePredicateConfig():
                     for pred in predicate.input_predicates:
                         dag_relationships.append((pred, name))
                 case WithinPredicateConfig():
@@ -2218,6 +2402,14 @@ class TaskExtractorConfig:
                             f"During predicate '{name}' uses the static predicate '{pred}', which has no "
                             "timestamp."
                         )
+            elif isinstance(predicate, ChangePredicateConfig):
+                of = self.predicates[predicate.of]
+                if not of.is_plain or of.static:
+                    raise ValueError(
+                        f"Change predicate '{name}' compares the values of '{predicate.of}', which must be a "
+                        "plain, non-static predicate: derived and static predicates have no measured values. "
+                        "To compare several codes as one measurement, list them in one plain predicate."
+                    )
 
         self._predicate_dag_graph = nx.DiGraph(dag_relationships)
         # A within predicate counting a special predicate (e.g. _ANY_EVENT) has no edge but is evaluated.
